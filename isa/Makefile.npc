@@ -1,0 +1,132 @@
+# Minimal build entry for running riscv-tests bodies on the current NPC/NEMU
+# environment. This bypasses env/p because NPC/NEMU do not yet implement the
+# CSR/trap/tohost protocol required by the stock `rv32ui-p-*` harness.
+
+XLEN ?= 32
+src_dir := .
+NPC_HOME ?= $(abspath $(src_dir)/../../npc)
+NPC ?= $(NPC_HOME)/build/obj_dir/npc
+REF_SO ?= $(abspath $(src_dir)/../../nemu/build/riscv32-nemu-interpreter-so)
+QUIET_REF ?= 1
+
+RESULT = .result
+COLOR_RED   = \033[1;31m
+COLOR_GREEN = \033[1;32m
+COLOR_NONE  = \033[0m
+
+ifeq ($(XLEN),32)
+  rv32ui_tests = \
+    simple \
+    add addi \
+    and andi \
+    auipc \
+    beq bge bgeu blt bltu bne \
+    jal jalr \
+    lb lbu lh lhu lw ld_st \
+    lui \
+    ma_data \
+    or ori \
+    sb sh sw st_ld \
+    sll slli \
+    slt slti sltiu sltu \
+    sra srai \
+    srl srli \
+    sub \
+    xor xori
+  rv32um_tests = \
+    div divu \
+    mul mulh mulhsu mulhu \
+    rem remu
+else
+$(error Makefile.npc currently supports XLEN=32 only)
+endif
+
+RISCV_PREFIX ?= /tools/Xilinx/Vitis/2024.2/gnu/riscv/lin/riscv64-unknown-elf/bin/riscv64-unknown-elf-
+RISCV_GCC ?= $(RISCV_PREFIX)gcc
+RISCV_OBJDUMP ?= $(RISCV_PREFIX)objdump
+RISCV_OBJCOPY ?= $(RISCV_PREFIX)objcopy
+RISCV_GCC_OPTS ?= -static -mcmodel=medany -fvisibility=hidden -nostdlib -nostartfiles -Wl,--build-id=none
+ARCH_OPTS ?= -march=rv32im -mabi=ilp32
+
+RV32UI_NPC_TESTS := $(addprefix rv32ui-npc-, $(rv32ui_tests))
+RV32UM_NPC_TESTS := $(addprefix rv32um-npc-, $(rv32um_tests))
+NPC_TESTS := $(RV32UI_NPC_TESTS) $(RV32UM_NPC_TESTS)
+NPC_BINS := $(addsuffix .bin, $(NPC_TESTS))
+NPC_DUMPS := $(addsuffix .dump, $(NPC_TESTS))
+
+RUN_UI_TESTS ?= $(rv32ui_tests)
+RUN_UM_TESTS ?= $(rv32um_tests)
+
+RUN_REF_FLAGS := $(if $(strip $(REF_SO)),--diff $(REF_SO),) $(if $(filter 1 yes true,$(QUIET_REF)),--quiet-ref,)
+
+vpath %.S $(src_dir)
+
+.PHONY: all clean run run-ui run-um build-npc
+
+all: $(NPC_BINS) $(NPC_DUMPS)
+
+build-npc:
+	@$(MAKE) -s -C $(NPC_HOME) all
+
+rv32ui-npc-%: rv32ui/%.S
+	$(RISCV_GCC) $(ARCH_OPTS) $(RISCV_GCC_OPTS) \
+	  -I$(src_dir)/../env/npc -I$(src_dir)/macros/scalar \
+	  -T$(src_dir)/../env/npc/link.ld $< -o $@
+
+rv32um-npc-%: rv32um/%.S
+	$(RISCV_GCC) $(ARCH_OPTS) $(RISCV_GCC_OPTS) \
+	  -I$(src_dir)/../env/npc -I$(src_dir)/macros/scalar \
+	  -T$(src_dir)/../env/npc/link.ld $< -o $@
+
+%.bin: %
+	$(RISCV_OBJCOPY) -O binary $< $@
+
+%.dump: %
+	$(RISCV_OBJDUMP) --disassemble-all --disassemble-zeroes \
+	  --section=.text --section=.text.startup --section=.text.init --section=.data $< > $@
+
+define RUN_SUITE_TEMPLATE
+	@$(shell > $(RESULT))
+	@for t in $($(1)); do \
+		bin="$(abspath $(2)-npc-$$t.bin)"; \
+		log="/tmp/$(2)-npc-$$t.log"; \
+		if $(NPC) $(RUN_REF_FLAGS) "$$bin" >"$$log" 2>&1; then \
+			printf "[%14s] $(COLOR_GREEN)PASS$(COLOR_NONE)\n" "$$t" >> $(RESULT); \
+		else \
+			printf "[%14s] $(COLOR_RED)***FAIL***$(COLOR_NONE)\n" "$$t" >> $(RESULT); \
+			cat "$$log"; \
+		fi; \
+	done
+	@echo "test list [$(words $($(1))) item(s)]:" $($(1))
+	@cat $(RESULT)
+	@rm -f $(RESULT)
+endef
+
+run-ui: $(addprefix rv32ui-npc-, $(addsuffix .bin, $(RUN_UI_TESTS))) build-npc
+	$(call RUN_SUITE_TEMPLATE,RUN_UI_TESTS,rv32ui)
+
+run-um: $(addprefix rv32um-npc-, $(addsuffix .bin, $(RUN_UM_TESTS))) build-npc
+	$(call RUN_SUITE_TEMPLATE,RUN_UM_TESTS,rv32um)
+
+run: $(NPC_BINS) build-npc
+	@$(shell > $(RESULT))
+	@for suite in rv32ui rv32um; do \
+		tests=""; \
+		if [ "$$suite" = "rv32ui" ]; then tests="$(RUN_UI_TESTS)"; else tests="$(RUN_UM_TESTS)"; fi; \
+		for t in $$tests; do \
+			bin="$(abspath $$suite-npc-$$t.bin)"; \
+			log="/tmp/$$suite-npc-$$t.log"; \
+			if $(NPC) $(RUN_REF_FLAGS) "$$bin" >"$$log" 2>&1; then \
+				printf "[%14s] $(COLOR_GREEN)PASS$(COLOR_NONE)\n" "$$suite/$$t" >> $(RESULT); \
+			else \
+				printf "[%14s] $(COLOR_RED)***FAIL***$(COLOR_NONE)\n" "$$suite/$$t" >> $(RESULT); \
+				cat "$$log"; \
+			fi; \
+		done; \
+	done
+	@echo "test list [$(words $(RUN_UI_TESTS)) ui + $(words $(RUN_UM_TESTS)) um item(s)]"
+	@cat $(RESULT)
+	@rm -f $(RESULT)
+
+clean:
+	rm -f $(NPC_TESTS) $(NPC_BINS) $(NPC_DUMPS)
